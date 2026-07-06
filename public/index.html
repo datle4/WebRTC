@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WebRTC Call</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #f4f4f4; margin: 0; padding: 20px; }
+    .panel { background: white; padding: 15px; margin-bottom: 20px; border-radius: 8px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); }
+    input, button { padding: 8px; margin: 5px; font-size: 14px; }
+    button { background-color: #007bff; color: white; border: none; cursor: pointer; border-radius: 4px; }
+    button:disabled { background-color: #ccc; cursor: not-allowed; }
+    .btn-danger { background-color: #dc3545; }
+    .btn-success { background-color: #28a745; }
+    
+    .grid-layout { display: flex; gap: 20px; }
+    .col { flex: 1; padding: 10px; border: 1px solid #eee; border-radius: 5px; background: #fafafa;}
+    
+    #clientList { list-style: none; padding: 0; }
+    #clientList li { background: #fff; padding: 8px; margin: 5px 0; cursor: pointer; border: 1px solid #ddd; border-radius: 4px; }
+    #clientList li.selected { outline: 2px solid #28a745; background: #e9fce9; }
+
+    #videoContainer { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; margin-top: 20px;}
+    .video-wrapper { position: relative; background: #000; border: 2px solid #333; border-radius: 5px; }
+    video { width: 300px; height: 225px; object-fit: cover; }
+    .name-label { position: absolute; bottom: 5px; left: 5px; color: white; background: rgba(0,0,0,0.6); padding: 2px 5px; font-size: 12px; border-radius: 3px; }
+    #logArea { background: #333; color: #0f0; padding: 10px; height: 100px; overflow-y: scroll; font-family: monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+
+  <div class="panel">
+    <h3>1. Đăng ký (Bắt buộc)</h3>
+    <input type="text" id="nameInput" placeholder="Nhập tên của bạn..." />
+    <button id="registerBtn" class="btn-success">Kết nối WebSocket</button>
+  </div>
+
+  <div class="panel grid-layout" id="actionPanel" style="opacity: 0.5; pointer-events: none;">
+    <div class="col">
+      <h3>Gọi 1-1</h3>
+      <ul id="clientList"></ul>
+      <button id="call1v1Btn" disabled>Gọi điện</button>
+      <button id="hangup1v1Btn" class="btn-danger" disabled>Dừng Gọi</button>
+      <button id="checkTurnBtn" style="background-color: #ffc107; color: black; font-weight: bold; width: 100%; margin-top: 10px;">
+      Kiểm tra đường truyền </button>
+    </div>
+    <div class="col">
+      <h3>Gọi Nhóm</h3>
+      <input type="text" id="roomInput" placeholder="Nhập roomId..." />
+      <button id="joinRoomBtn">Vào phòng</button>
+      <button id="startGroupCallBtn" disabled>Bắt đầu Gọi Nhóm</button>
+      <button id="leaveRoomBtn" class="btn-danger" disabled>Rời phòng</button>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div id="logArea"></div>
+  </div>
+
+  <div id="videoContainer">
+    <div class="video-wrapper" id="localVideoWrapper" style="display: none;">
+      <video id="localVideo" autoplay playsinline muted></video>
+      <div class="name-label">Tôi (Local)</div>
+    </div>
+  </div>
+
+  <div id="incomingCallModal" style="display:none; position:fixed; top:50%; left:50%; transform:translate(-50%, -50%); background:white; padding:25px; border:2px solid #28a745; border-radius:10px; z-index:1000; box-shadow:0 0 15px rgba(0,0,0,0.3); text-align:center;">
+    <h3 id="incomingCallText" style="margin-top:0;">Ai đó đang gọi...</h3>
+    <button id="acceptCallBtn" class="btn-success">Nghe máy</button>
+    <button id="rejectCallBtn" class="btn-danger">Từ chối</button>
+  </div>
+
+  <script>
+    const SIGNALING_URL = window.location.origin.replace(/^http/, 'ws');
+    let ws;
+    let localStream = null;
+    let peerConnections = {}; 
+    let myName = '';
+    
+    // State quản lý
+    let selected1v1Target = '';
+    let myRoom = '';
+    let roomUsers = [];
+    let isGroupMode = false; 
+
+    // Xử lý Queue chống lỗi đen màn hình
+    let pendingOffer = null; 
+    let candidateQueue = {}; 
+
+    const logArea = document.getElementById('logArea');
+    function log(msg) { logArea.innerHTML += `> ${msg}<br>`; logArea.scrollTop = logArea.scrollHeight; }
+
+    async function initCamera() {
+      if (localStream) return;
+      try {
+        localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        document.getElementById('localVideo').srcObject = localStream;
+        document.getElementById('localVideoWrapper').style.display = 'block';
+      } catch (err) { alert("Lỗi Camera/Mic!"); throw err; }
+    }
+
+ 
+    function getIceConfig() {
+      return { 
+        iceServers: [
+          // 1. STUN server dự phòng của Google
+          { urls: 'stun:stun.l.google.com:19302' },
+          
+          // 2. STUN server của Metered
+          { urls: "stun:stun.relay.metered.ca:80" },
+          
+          // 3. Dàn TURN server của bạn (Hỗ trợ cả UDP, TCP và TLS)
+          {
+            urls: "turn:global.relay.metered.ca:80",
+            username: "c918b97930df1eee2a6866c0",
+            credential: "dWrGQU2pwTmkbymO",
+          },
+          {
+            urls: "turn:global.relay.metered.ca:80?transport=tcp",
+            username: "c918b97930df1eee2a6866c0",
+            credential: "dWrGQU2pwTmkbymO",
+          },
+          {
+            urls: "turn:global.relay.metered.ca:443",
+            username: "c918b97930df1eee2a6866c0",
+            credential: "dWrGQU2pwTmkbymO",
+          },
+          {
+            urls: "turns:global.relay.metered.ca:443?transport=tcp",
+            username: "c918b97930df1eee2a6866c0",
+            credential: "dWrGQU2pwTmkbymO",
+          }
+        ],
+      };
+    }
+
+    // REGISTER & WEBSOCKET SETUP
+    document.getElementById('registerBtn').addEventListener('click', async () => {
+      myName = document.getElementById('nameInput').value.trim();
+      if (!myName) return alert("Vui lòng nhập Tên!");
+
+      await initCamera();
+
+      ws = new WebSocket(SIGNALING_URL);
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ type: 'register', name: myName }));
+        document.getElementById('actionPanel').style = ""; 
+        document.getElementById('registerBtn').disabled = true;
+        document.getElementById('nameInput').disabled = true;
+        log(`Đã đăng ký với tên: ${myName}`);
+      };
+
+      ws.onmessage = async (event) => {
+        const message = JSON.parse(event.data);
+        
+        switch (message.type) {
+          case 'clientList':
+            updateClientList(message.clients);
+            break;
+
+          case 'roomMembers':
+            const oldUsers = [...roomUsers];
+            
+            // 2. Cập nhật danh sách mới từ server (loại bỏ bản thân ra)
+            roomUsers = message.members.filter(m => m !== myName);
+
+            // 3. Tìm ra những người mới vào (có trong mảng mới nhưng chưa có trong mảng cũ)
+            const newlyJoined = roomUsers.filter(user => !oldUsers.includes(user));
+
+            // 4. In ra thông báo cho từng người mới vào
+            newlyJoined.forEach(newUser => {
+              log(`${newUser} đã vô phòng ${myRoom}`);
+            });
+
+            // 5. In thêm tổng hợp danh sách hiện tại cho dễ nhìn
+            if (roomUsers.length > 0) {
+              log(`Thành viên trong phòng ${myRoom} hiện tại: ${roomUsers.join(', ')}`);
+            } else {
+              log(`Phòng ${myRoom} hiện chỉ có mình bạn.`);
+            }
+
+            document.getElementById('startGroupCallBtn').disabled = false;
+            break;
+
+          case 'memberLeft':
+            log(`${message.name} đã rời phòng.`);
+            roomUsers = roomUsers.filter(u => u !== message.name);
+            if (roomUsers.length > 0) {
+              log(`Thành viên trong phòng ${myRoom} hiện tại: ${roomUsers.join(', ')}`);
+            } else {
+              log(`Phòng ${myRoom} hiện tại chỉ còn mình bạn.`);
+            }
+            removePeer(message.name);
+            break;
+
+          case 'endCall':
+            log("Đối tác đã kết thúc cuộc gọi.");
+            cleanupCalls();
+            break;
+
+          case 'offer':
+            isGroupMode = !!message.roomId; 
+            if (!isGroupMode) {
+              // Hiện Modal gọi 1-1
+              document.getElementById('incomingCallText').innerText = `${message.sender} đang gọi 1-1 cho bạn...`;
+              document.getElementById('incomingCallModal').style.display = 'block';
+              pendingOffer = message; 
+            } else {
+              // Tự động kết nối nếu là gọi nhóm
+              log(`[ Gọi nhóm] Đang tự động kết nối với ${message.sender}...`);
+              await handleOffer(message); 
+            }
+            break;
+
+          case 'answer': 
+            await handleAnswer(message); 
+            break;
+
+          case 'candidate': 
+            await handleCandidate(message); 
+            break;
+        }
+      };
+    });
+
+    // NÚT NGHE MÁY / TỪ CHỐI
+    document.getElementById('acceptCallBtn').addEventListener('click', async () => {
+      document.getElementById('incomingCallModal').style.display = 'none';
+      if (pendingOffer) {
+        log(`Đã bắt máy cuộc gọi từ ${pendingOffer.sender}`);
+        document.getElementById('hangup1v1Btn').disabled = false;
+        await handleOffer(pendingOffer); 
+        pendingOffer = null;
+      }
+    });
+
+    document.getElementById('rejectCallBtn').addEventListener('click', () => {
+      document.getElementById('incomingCallModal').style.display = 'none';
+      if (pendingOffer) {
+        log(`Đã từ chối cuộc gọi từ ${pendingOffer.sender}`);
+        ws.send(JSON.stringify({ type: 'endCall', sender: myName }));
+        pendingOffer = null;
+      }
+    });
+
+    // GỌI 1-1
+    function updateClientList(clients) {
+      const list = document.getElementById('clientList');
+      list.innerHTML = '';
+      clients.forEach(name => {
+        if (name === myName) return;
+        const li = document.createElement('li');
+        li.textContent = name;
+        if (name === selected1v1Target) li.classList.add('selected');
+        li.onclick = () => {
+          selected1v1Target = name;
+          document.querySelectorAll('#clientList li').forEach(el => el.classList.remove('selected'));
+          li.classList.add('selected');
+          document.getElementById('call1v1Btn').disabled = false;
+        };
+        list.appendChild(li);
+      });
+    }
+
+    document.getElementById('call1v1Btn').addEventListener('click', () => {
+      if (!selected1v1Target) return;
+      isGroupMode = false;
+      log(`Bắt đầu gọi 1-1 cho ${selected1v1Target} lúc ${new Date().toLocaleTimeString()}`); // Thêm thời gian bắt đầu
+      createPeerConnection(selected1v1Target, true, null); 
+      document.getElementById('call1v1Btn').disabled = true;
+      document.getElementById('hangup1v1Btn').disabled = false;
+    });
+
+    document.getElementById('hangup1v1Btn').addEventListener('click', () => {
+      ws.send(JSON.stringify({ type: 'endCall', sender: myName, time: new Date().toLocaleTimeString() })); // Thêm thời gian kết thúc
+      cleanupCalls();
+    });
+
+    // GỌI NHÓM
+    document.getElementById('joinRoomBtn').addEventListener('click', () => {
+      myRoom = document.getElementById('roomInput').value.trim();
+      if (!myRoom) return alert("Nhập roomId!");
+      ws.send(JSON.stringify({ type: 'joinRoom', name: myName, roomId: myRoom }));
+      document.getElementById('joinRoomBtn').disabled = true;
+      document.getElementById('leaveRoomBtn').disabled = false;
+    });
+
+    document.getElementById('startGroupCallBtn').addEventListener('click', () => {
+      isGroupMode = true;
+      log(`Bắt đầu gọi nhóm lúc ${new Date().toLocaleTimeString()}...`);
+      document.getElementById('startGroupCallBtn').disabled = true;
+      roomUsers.forEach(peerName => createPeerConnection(peerName, true, myRoom));
+    });
+
+    document.getElementById('leaveRoomBtn').addEventListener('click', () => {
+      ws.send(JSON.stringify({ type: 'leaveRoom', roomId: myRoom, sender: myName, time: new Date().toLocaleTimeString() })); // Thêm thời gian rời phòng
+      myRoom = '';
+      document.getElementById('joinRoomBtn').disabled = false;
+      document.getElementById('startGroupCallBtn').disabled = true;
+      document.getElementById('leaveRoomBtn').disabled = true;
+      cleanupCalls(); 
+    });
+
+    // CÁC HÀM XỬ LÝ CUỘC GỌI
+    async function createPeerConnection(peerName, isInitiator, roomId = null) {
+      const pc = new RTCPeerConnection(getIceConfig());
+      peerConnections[peerName] = pc;
+
+      pc.onconnectionstatechange = () => {
+        log(`[Trạng thái Connection] ${peerName}: ${pc.connectionState}`);
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        log(`[Trạng thái ICE] ${peerName}: ${pc.iceConnectionState}`);
+      };
+
+      localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+
+      pc.ontrack = (event) => {
+        let video = document.getElementById(`video-${peerName}`);
+        if (!video) {
+          const wrapper = document.createElement('div');
+          wrapper.className = 'video-wrapper';
+          wrapper.id = `wrapper-${peerName}`;
+          video = document.createElement('video');
+          video.id = `video-${peerName}`;
+          video.autoplay = true;
+          video.playsinline = true;
+          const label = document.createElement('div');
+          label.className = 'name-label';
+          label.innerText = peerName;
+          wrapper.appendChild(video);
+          wrapper.appendChild(label);
+          document.getElementById('videoContainer').appendChild(wrapper);
+        }
+        
+        // Gán stream an toàn
+        if (event.streams && event.streams[0]) {
+          video.srcObject = event.streams[0];
+        } else {
+          if (!video.srcObject) video.srcObject = new MediaStream();
+          video.srcObject.addTrack(event.track);
+        }
+      };
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate) {
+          ws.send(JSON.stringify({ type: 'candidate', roomId: roomId, sender: myName, target: peerName, candidate: event.candidate }));
+        }
+      };
+
+      if (isInitiator) {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        ws.send(JSON.stringify({ type: 'offer', roomId: roomId, sender: myName, target: peerName, offer: offer }));
+      }
+      return pc;
+    }
+
+    async function handleOffer(message) {
+      let pc = peerConnections[message.sender];
+      if (!pc) pc = await createPeerConnection(message.sender, false, message.roomId);
+      
+      // Chờ gán Offer xong hoàn toàn
+      await pc.setRemoteDescription(new RTCSessionDescription(message.offer));
+
+      // Nhồi candidate đã bị xếp hàng vào
+      if (candidateQueue[message.sender]) {
+        for (let candidate of candidateQueue[message.sender]) {
+          try { await pc.addIceCandidate(new RTCIceCandidate(candidate)); } catch (e) {}
+        }
+        delete candidateQueue[message.sender];
+      }
+
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      ws.send(JSON.stringify({ type: 'answer', roomId: message.roomId, sender: myName, target: message.sender, answer: answer }));
+    }
+
+    async function handleAnswer(message) {
+      const pc = peerConnections[message.sender];
+      if (pc) {
+        // 1. Nhận SDP Answer từ đối tác
+        await pc.setRemoteDescription(new RTCSessionDescription(message.answer));
+        
+        log(`${message.sender} đã chấp nhận lời mời. Kết nối WebRTC thành công!`);
+
+        // 2. FIX LỖI: Nhồi các ICE candidate đã bị xếp hàng vào Caller
+        if (candidateQueue[message.sender]) {
+          for (let candidate of candidateQueue[message.sender]) {
+            try { 
+              await pc.addIceCandidate(new RTCIceCandidate(candidate)); 
+            } catch (e) { 
+              console.error("Lỗi nhồi candidate:", e); 
+            }
+          }
+          // Xóa hàng đợi sau khi xử lý xong
+          delete candidateQueue[message.sender];
+        }
+      }
+    }
+
+    async function handleCandidate(message) {
+      const pc = peerConnections[message.sender];
+      
+      // Nếu đã có PC và đã có RemoteDescription thì mới nhồi trực tiếp
+      if (pc && pc.remoteDescription) {
+        try { await pc.addIceCandidate(new RTCIceCandidate(message.candidate)); } catch (e) {}
+      } else {
+        // Chưa sẵn sàng thì cho vào hàng đợi (Queue)
+        if (!candidateQueue[message.sender]) candidateQueue[message.sender] = [];
+        candidateQueue[message.sender].push(message.candidate);
+      }
+    }
+
+    function removePeer(peerName) {
+      if (peerConnections[peerName]) {
+        peerConnections[peerName].close();
+        delete peerConnections[peerName];
+      }
+      const wrapper = document.getElementById(`wrapper-${peerName}`);
+      if (wrapper) wrapper.remove();
+    }
+
+    function cleanupCalls() {
+      for (const peer in peerConnections) peerConnections[peer].close();
+      peerConnections = {};
+      document.querySelectorAll('.video-wrapper').forEach(w => { if (w.id !== 'localVideoWrapper') w.remove(); });
+      document.getElementById('call1v1Btn').disabled = !selected1v1Target;
+      document.getElementById('hangup1v1Btn').disabled = true;
+    }
+
+
+    document.getElementById('checkTurnBtn').addEventListener('click', async () => {
+      if (!selected1v1Target) {
+        alert("Vui lòng chọn 1 người và thực hiện cuộc gọi trước khi kiểm tra!");
+        return;
+      }
+
+      const pc = peerConnections[selected1v1Target];
+      if (!pc || pc.connectionState !== 'connected') {
+        log(`[LỖI] Chưa kết nối thành công với ${selected1v1Target}.`);
+        return;
+      }
+
+      try {
+        const stats = await pc.getStats();
+        let isRelay = false;
+        log(`--- BẮT ĐẦU KIỂM TRA ĐƯỜNG TRUYỀN ---`);
+
+        stats.forEach(report => {
+          if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+            const local = stats.get(report.localCandidateId);
+            const remote = stats.get(report.remoteCandidateId);
+            
+            if (local && local.candidateType === 'relay') {
+              isRelay = true;
+              log(`> Local Candidate: RELAY (TURN) - IP: ${local.address}`);
+            } else if (local) {
+              log(`> Local Candidate: ${local.candidateType} - IP: ${local.address}`);
+            }
+
+            if (remote && remote.candidateType === 'relay') {
+              isRelay = true;
+              log(`> Remote Candidate: RELAY (TURN) - IP: ${remote.address}`);
+            } else if (remote) {
+              log(`> Remote Candidate: ${remote.candidateType} - IP: ${remote.address}`);
+            }
+          }
+        });
+
+        if (isRelay) {
+          log(`=> Có qua TURN (Relay).`);
+        } else {
+          log(`=> Kết nối trực tiếp LAN/P2P, không qua TURN.`);
+        }
+        log(`-------------------------------------`);
+      } catch (err) {
+        console.error("Lỗi getStats:", err);
+      }
+    });
+  </script>
+</body>
+</html>
